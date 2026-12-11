@@ -14,7 +14,7 @@ Rule of the project: nothing here is guessed. "Not documented" means exactly tha
 
 | # | Topic | Finding | SDK decision |
 |---|---|---|---|
-| 1 | Batch size | [DOC] WebSocket page: "up to 15 transactions"; [DOC] error 21514: "maximum 50 transactions allowed per batch". | REST batches ≤ 50, WS batches ≤ 15 (`engine.MaxBatchSizeREST/WS`). |
+| 1 | Batch size | [DOC] WebSocket page: "up to 15 transactions"; [DOC] error 21514: "maximum 50 transactions allowed per batch". | REST batches ≤ 50, WS batches ≤ 15 (`lighter.MaxBatchSizeREST/WS`). |
 | 2 | Reserved API key indices | [DOC] get-started: 0–1 reserved; [DOC] api-keys: 0–3 reserved; [GO] validates 0..254. | Config accepts 2..254 by convention; 255 is rejected. |
 | 3 | Transaction types | [DOC] constants page lists up to type 30; [GO] also has 33–37 (staking), 41–45 (account config, integrator). | `types.TxType` lists the [GO] set. |
 | 4 | Auth token | [DOC] `{expiry}:{account}:{apiKey}:{random_hex}`; [GO] the last part is the Schnorr signature of the message. | Implemented as [GO]. |

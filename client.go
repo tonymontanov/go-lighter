@@ -43,6 +43,13 @@ import (
 	"github.com/tonymontanov/go-lighter/internal/ws"
 )
 
+const (
+	// MaxBatchSizeREST is the maximum transactions per REST sendTxBatch request.
+	MaxBatchSizeREST int = engine.MaxBatchSizeREST
+	// MaxBatchSizeWS is the maximum transactions per WebSocket sendTxBatch message.
+	MaxBatchSizeWS int = engine.MaxBatchSizeWS
+)
+
 // Client — root SDK object. Safe for concurrent use.
 type Client struct {
 	cfg     Config

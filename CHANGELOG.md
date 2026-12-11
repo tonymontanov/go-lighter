@@ -6,7 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Nothing yet.
+## [1.1.0] — 2026-12-11
+
+- Expose `lighter.MaxBatchSizeREST` and `lighter.MaxBatchSizeWS`.
+- Split `CancelForgottenOrders` into ordered batches on the selected key and
+  transport. Its receipt counts only acknowledged transactions, including on
+  a partial failure. The returned orders include the failed attempt and omit
+  the unattempted suffix. Subsequent chunks are never retried automatically.
 
 ## [1.0.0] — 2026-10-26 (Perpetuals)
 
@@ -60,5 +66,6 @@ Nothing yet.
 - Tooling: Makefile, golangci-lint config, GitHub Actions (fmt, vet, race,
   cgo-free build, lint), vector generator module.
 
-[Unreleased]: https://github.com/tonymontanov/go-lighter/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/tonymontanov/go-lighter/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/tonymontanov/go-lighter/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/tonymontanov/go-lighter/releases/tag/v1.0.0

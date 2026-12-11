@@ -30,6 +30,7 @@ package perpetuals
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -82,6 +83,7 @@ type mockExchange struct {
 	sends     []url.Values
 	sendResp  string
 	sendCode  int
+	onBatch   func(int) (int, string)
 	wsFrames  []string
 	onWsFrame func(conn *websocket.Conn, frame string)
 }
@@ -135,6 +137,12 @@ func newMockExchange(t *testing.T) *mockExchange {
 			var raw, _ = io.ReadAll(r.Body)
 			var form, _ = url.ParseQuery(string(raw))
 			m.sends = append(m.sends, form)
+			if endpoint == "sendTxBatch" && m.onBatch != nil {
+				code, body := m.onBatch(m.calls[endpoint])
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, body)
+				return
+			}
 			w.WriteHeader(m.sendCode)
 			_, _ = io.WriteString(w, m.sendResp)
 		default:
@@ -696,5 +704,132 @@ func TestStreams(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no positions push")
+	}
+}
+
+func TestForgottenBatchChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ws, fail bool
+		limit    int
+	}{
+		{"rest", false, false, 50}, {"ws", true, false, 15}, {"unknown", false, true, 50}, {"short", false, true, 50}, {"reject", false, true, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m *mockExchange = newMockExchange(t)
+			var n int = 2*tc.limit + 1
+			var rows []string
+			for i := 1; i <= n; i++ {
+				rows = append(rows, fmt.Sprintf(`{"market_index":0,"order_index":%d,"created_at":1}`, i))
+			}
+			m.rest["accountActiveOrders"] = `{"code":200,"orders":[` + strings.Join(rows, ",") + `]}`
+			var sends []string
+			var lock sync.Mutex
+			m.onBatch = func(call int) (int, string) {
+				if tc.fail && call == 2 {
+					if tc.name == "short" {
+						return 200, `{"code":200,"tx_hash":["partial"]}`
+					}
+					if tc.name == "reject" {
+						return 400, `{"code":20001,"message":"invalid param"}`
+					}
+					return 200, "invalid receipt"
+				}
+				return 200, `{"code":200,"predicted_execution_time_ms":123,"volume_quota_remaining":456}`
+			}
+			m.onWsFrame = func(conn *websocket.Conn, frame string) {
+				var msg struct {
+					Type string `json:"type"`
+					Data struct {
+						ID    string `json:"id"`
+						Infos string `json:"tx_infos"`
+					} `json:"data"`
+				}
+				if codec.Unmarshal([]byte(frame), &msg) != nil || msg.Type != "jsonapi/sendtxbatch" {
+					return
+				}
+				lock.Lock()
+				sends = append(sends, msg.Data.Infos)
+				lock.Unlock()
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"code":200,"id":"%s","predicted_execution_time_ms":123,"volume_quota_remaining":456}`, msg.Data.ID)))
+			}
+			var root, perps = newSection(t, m, func(cfg *lighter.Config) {
+				cfg.ExtraKeys = []lighter.APIKeyConfig{{Index: 3, PrivateKey: testPrivateKey}}
+				if tc.ws {
+					cfg.NonceMode = lighter.NonceModeSkip
+				}
+			})
+			var ctx context.Context = context.Background()
+			var trading *TradingClient = perps.Trading()
+			if tc.ws {
+				if err := root.WarmUpPost(ctx); err != nil {
+					t.Fatal(err)
+				}
+				trading = trading.WS()
+			}
+			var opts types.SendOptions = types.SendOptions{APIKeyIndex: 3, ExpiredAtMs: time.Now().Add(time.Minute).UnixMilli()}
+			var first int64 = 42
+			if tc.name == "rest" {
+				opts.Nonce = 120
+				first = 120
+			}
+			var stale, receipt, err = trading.CancelForgottenOrders(ctx, "ETH", time.Second, opts)
+			if tc.ws {
+				first = receipt.FirstNonce
+				if first < 1_000_000_000_000 {
+					t.Fatalf("skip-mode nonce %d", first)
+				}
+			}
+			var confirmed, attempted int = n, n
+			if tc.fail {
+				confirmed = tc.limit
+				attempted = 2 * tc.limit
+			}
+			if (err != nil) != tc.fail || receipt.Count != confirmed || len(receipt.TxHashes) != confirmed || len(stale) != attempted || receipt.FirstNonce != first || receipt.APIKeyIndex != 3 || receipt.PredictedExecutionTimeMs != 123 || receipt.VolumeQuotaRemaining != 456 {
+				t.Fatalf("orders=%d receipt count=%d hashes=%d first=%d err=%v", len(stale), receipt.Count, len(receipt.TxHashes), receipt.FirstNonce, err)
+			}
+			if tc.fail {
+				m.mu.Lock()
+				m.rest["nextNonce"] = `{"code":200,"nonce":1000}`
+				m.mu.Unlock()
+				var next, nextErr = trading.CancelOrder(ctx, types.CancelOrderRequest{Symbol: "ETH", OrderIndex: 999}, types.SendOptions{APIKeyIndex: 3})
+				var want int64 = 1000
+				if tc.name == "reject" {
+					want = first + int64(confirmed)
+				}
+				if nextErr != nil || next.Nonce != want {
+					t.Fatalf("next nonce %d want %d err=%v", next.Nonce, want, nextErr)
+				}
+			}
+			lock.Lock()
+			defer lock.Unlock()
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if tc.ws && len(m.sends) != 0 {
+				t.Fatal("unexpected REST send")
+			}
+			for _, form := range m.sends {
+				if raw := form.Get("tx_infos"); raw != "" {
+					sends = append(sends, raw)
+				}
+			}
+			var total int
+			for _, raw := range sends {
+				var infos []string
+				if err := codec.Unmarshal([]byte(raw), &infos); err != nil || len(infos) != min(tc.limit, attempted-total) {
+					t.Fatalf("chunk size %d, err=%v", len(infos), err)
+				}
+				for _, item := range infos {
+					var info decodedInfo
+					if err := codec.Unmarshal([]byte(item), &info); err != nil || info.Index != int64(total+1) || info.Nonce != first+int64(total) || stale[total].OrderIndex != info.Index || info.ExpiredAt != opts.ExpiredAtMs || info.ApiKeyIndex != 3 {
+						t.Fatalf("row %d: %+v", total, info)
+					}
+					total++
+				}
+			}
+			if total != attempted {
+				t.Fatalf("sent %d, want %d", total, attempted)
+			}
+		})
 	}
 }

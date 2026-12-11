@@ -25,7 +25,7 @@ RESULT CONVENTION:
                           and on the order streams.
 
 EMULATED OPERATIONS:
-  - CancelForgottenOrders : active orders older than a TTL → one batch cancel.
+  - CancelForgottenOrders : active orders older than a TTL → transport-sized batch cancels.
 Cancel-all is native (transaction type 16, optionally scoped to one market).
 */
 
@@ -109,8 +109,11 @@ func (t *TradingClient) GetInactiveOrders(ctx context.Context, symbol string, li
 
 /*
 CancelForgottenOrders cancels the active orders of symbol (""= every perp
-market) older than ttl, in one batch, and returns the orders it tried to
-cancel together with the batch receipt. Nothing is sent when no order is
+market) older than ttl, in transport-sized batches. It returns the attempted
+orders in request order and a receipt for the acknowledged prefix. On error,
+orders beyond receipt.Count in that slice belong to the failed attempt.
+The suffix after that chunk is never submitted. Quota and execution time
+refer to the last acknowledged chunk. Nothing is sent when no order is
 old enough (an empty receipt is returned).
 */
 func (t *TradingClient) CancelForgottenOrders(ctx context.Context, symbol string, ttl time.Duration, options types.SendOptions) ([]types.Order, types.BatchReceipt, error) {
@@ -144,11 +147,13 @@ func (t *TradingClient) CancelForgottenOrders(ctx context.Context, symbol string
 		if info == nil {
 			continue
 		}
+		stale[len(requests)] = stale[i]
 		requests = append(requests, types.CancelOrderRequest{Symbol: info.Symbol, OrderIndex: stale[i].OrderIndex})
 	}
 	var receipt types.BatchReceipt
-	receipt, err = t.CancelBatchOrders(ctx, requests, options)
-	return stale, receipt, err
+	var attempted int
+	attempted, receipt, err = domain.CancelForgottenBatch(ctx, t.c.engine(), t.c.prof(), requests, options, t.transport)
+	return stale[:attempted], receipt, err
 }
 
 // NextNonce fetches the next nonce of a configured key from the exchange

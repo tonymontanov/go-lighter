@@ -42,6 +42,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,6 +69,13 @@ const (
 	// TransportWS — WebSocket jsonapi/sendtx.
 	TransportWS
 )
+
+func (t Transport) batchLimit() int {
+	if t == TransportWS {
+		return MaxBatchSizeWS
+	}
+	return MaxBatchSizeREST
+}
 
 const (
 	// MaxBatchSizeREST — "maximum 50 transactions allowed per batch" (error 21514).
@@ -594,11 +602,7 @@ func (e *Engine) SendBatch(ctx context.Context, txs []tx.Tx, opts SendOptions) (
 	if len(txs) == 0 {
 		return receipt, lterr.New(lterr.ErrorKindInvalidRequest, "engine: empty batch", nil)
 	}
-	var maxSize int = MaxBatchSizeREST
-	if opts.Transport == TransportWS {
-		maxSize = MaxBatchSizeWS
-	}
-	if len(txs) > maxSize {
+	if len(txs) > opts.Transport.batchLimit() {
 		return receipt, lterr.New(lterr.ErrorKindInvalidRequest, "engine: batch exceeds the maximum size", nil)
 	}
 	var kl *keyLane
@@ -629,7 +633,77 @@ func (e *Engine) SendBatch(ctx context.Context, txs []tx.Tx, opts SendOptions) (
 	} else {
 		reservation = nonce.Reservation{Nonce: opts.Nonce, Count: len(txs)}
 	}
-	receipt.FirstNonce = reservation.Nonce
+	var outcome nonce.Outcome
+	receipt, outcome, err = e.sendReservedBatch(ctx, txs, opts, kl, reservation.Nonce, false)
+	if useLane {
+		kl.lane.Release(reservation, outcome)
+	}
+	return receipt, err
+}
+
+// SendBatchChunks sends a series on one key using consecutive nonces. attempted
+// includes a chunk once handed to the signing/sending path, even if local
+// validation or signing fails before transmission. The receipt covers
+// only positively acknowledged chunks.
+func (e *Engine) SendBatchChunks(ctx context.Context, txs []tx.Tx, opts SendOptions) (attempted int, accepted types.BatchReceipt, err error) {
+	var kl *keyLane
+	kl, err = e.selectKey(opts.APIKeyIndex)
+	if err != nil {
+		return
+	}
+	var useLane bool = opts.Nonce == 0
+	if useLane && kl.lane.Serialized() {
+		kl.lane.Lock()
+		defer kl.lane.Unlock()
+	}
+	var first int64 = opts.Nonce
+	var limit int = opts.Transport.batchLimit()
+	for start := 0; start < len(txs); {
+		var end int = start + min(limit, len(txs)-start)
+		var outcome nonce.Outcome = nonce.OutcomeRejected
+		err = ctx.Err()
+		if err == nil {
+			err = e.admitSendTx(txs[start].Type(), end-start)
+		}
+		if start == 0 && err != nil {
+			return
+		}
+		if start == 0 && useLane {
+			var reservation nonce.Reservation
+			reservation, err = kl.lane.Acquire(ctx, len(txs))
+			if err != nil {
+				return
+			}
+			first = reservation.Nonce
+		}
+		var part types.BatchReceipt
+		if err == nil {
+			part, outcome, err = e.sendReservedBatch(ctx, txs[start:end], opts, kl, first+int64(start), true)
+			attempted = end
+		}
+		if err != nil {
+			if useLane {
+				kl.lane.Release(nonce.Reservation{Nonce: first + int64(start), Count: len(txs) - start}, outcome)
+			}
+			return
+		}
+		if start == 0 {
+			accepted = part
+		} else {
+			accepted.TxHashes = append(accepted.TxHashes, part.TxHashes...)
+			accepted.Count += part.Count
+			accepted.PredictedExecutionTimeMs = part.PredictedExecutionTimeMs
+			accepted.VolumeQuotaRemaining = part.VolumeQuotaRemaining
+		}
+		start = end
+	}
+	return
+}
+
+func (e *Engine) sendReservedBatch(ctx context.Context, txs []tx.Tx, opts SendOptions, kl *keyLane, first int64, checkHashList bool) (types.BatchReceipt, nonce.Outcome, error) {
+	var receipt types.BatchReceipt
+	var err error
+	receipt.FirstNonce = first
 	receipt.Count = len(txs)
 	receipt.APIKeyIndex = kl.key.Index
 
@@ -640,7 +714,7 @@ func (e *Engine) SendBatch(ctx context.Context, txs []tx.Tx, opts SendOptions) (
 	var hashes []signing.Hash = make([]signing.Hash, len(txs))
 	var i int
 	for i = 0; i < len(txs); i++ {
-		err = e.fill(txs[i], kl, reservation.Nonce+int64(i), &opts)
+		err = e.fill(txs[i], kl, first+int64(i), &opts)
 		if err != nil {
 			break
 		}
@@ -658,10 +732,7 @@ func (e *Engine) SendBatch(ctx context.Context, txs []tx.Tx, opts SendOptions) (
 	if err != nil {
 		*pooled = scratch
 		e.buffers.Put(pooled)
-		if useLane {
-			kl.lane.Release(reservation, nonce.OutcomeRejected)
-		}
-		return receipt, err
+		return receipt, nonce.OutcomeRejected, err
 	}
 	// scratch may have been reallocated while appending: re-slice the infos.
 	var offset int
@@ -702,13 +773,15 @@ func (e *Engine) SendBatch(ctx context.Context, txs []tx.Tx, opts SendOptions) (
 	*pooled = scratch
 	e.buffers.Put(pooled)
 
-	if useLane {
-		kl.lane.Release(reservation, outcomeOf(err))
-	}
 	if err != nil {
-		return receipt, err
+		return receipt, outcomeOf(err), err
 	}
 	receipt.TxHashes = hashList(response.TxHash)
+	if checkHashList && len(response.TxHash) > 0 && response.TxHash[0] == '[' {
+		if len(receipt.TxHashes) != len(txs) || slices.Contains(receipt.TxHashes, "") {
+			return receipt, nonce.OutcomeUnknown, lterr.New(lterr.ErrorKindUnknown, "engine: incomplete batch transaction hash list", nil)
+		}
+	}
 	if len(receipt.TxHashes) == 0 {
 		receipt.TxHashes = make([]string, len(txs))
 		for i = 0; i < len(txs); i++ {
@@ -717,7 +790,7 @@ func (e *Engine) SendBatch(ctx context.Context, txs []tx.Tx, opts SendOptions) (
 	}
 	receipt.PredictedExecutionTimeMs = response.PredictedExecutionTimeMs
 	receipt.VolumeQuotaRemaining = response.VolumeQuotaRemaining
-	return receipt, nil
+	return receipt, nonce.OutcomeAccepted, nil
 }
 
 // formPool — buffers of form bodies (separate from tx_info buffers because

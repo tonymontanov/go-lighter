@@ -280,9 +280,26 @@ func CancelOrder(ctx context.Context, e *engine.Engine, p *Profile, request type
 
 // CancelBatchOrders cancels several orders in one sendTxBatch.
 func CancelBatchOrders(ctx context.Context, e *engine.Engine, p *Profile, requests []types.CancelOrderRequest, options types.SendOptions, transport engine.Transport) (types.BatchReceipt, error) {
+	var txs, err = cancelBatchTransactions(ctx, p, requests)
+	if err != nil {
+		return types.BatchReceipt{}, err
+	}
+	return e.SendBatch(ctx, txs, sendOptions(options, transport, ratelimit.CategoryCancel))
+}
+
+// CancelForgottenBatch splits the filtered orders across transport requests.
+func CancelForgottenBatch(ctx context.Context, e *engine.Engine, p *Profile, requests []types.CancelOrderRequest, options types.SendOptions, transport engine.Transport) (int, types.BatchReceipt, error) {
+	var txs, err = cancelBatchTransactions(ctx, p, requests)
+	if err != nil {
+		return 0, types.BatchReceipt{}, err
+	}
+	return e.SendBatchChunks(ctx, txs, sendOptions(options, transport, ratelimit.CategoryCancel))
+}
+
+func cancelBatchTransactions(ctx context.Context, p *Profile, requests []types.CancelOrderRequest) ([]tx.Tx, error) {
 	const operation string = "CancelBatchOrders"
 	if len(requests) == 0 {
-		return types.BatchReceipt{}, p.invalid(operation, "empty batch")
+		return nil, p.invalid(operation, "empty batch")
 	}
 	var txs []tx.Tx = make([]tx.Tx, len(requests))
 	var cancels []tx.CancelOrder = make([]tx.CancelOrder, len(requests))
@@ -290,11 +307,11 @@ func CancelBatchOrders(ctx context.Context, e *engine.Engine, p *Profile, reques
 	for i = 0; i < len(requests); i++ {
 		var err error = p.cancelWire(ctx, operation, i, &requests[i], &cancels[i])
 		if err != nil {
-			return types.BatchReceipt{}, err
+			return nil, err
 		}
 		txs[i] = &cancels[i]
 	}
-	return e.SendBatch(ctx, txs, sendOptions(options, transport, ratelimit.CategoryCancel))
+	return txs, nil
 }
 
 /*
