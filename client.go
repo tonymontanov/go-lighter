@@ -61,6 +61,7 @@ type Client struct {
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 
+	closeOnce  sync.Once
 	streamOnce sync.Once
 	streamConn *ws.Conn
 	postOnce   sync.Once
@@ -128,6 +129,8 @@ func NewClient(cfg Config) (*Client, error) {
 		Observer:           observer,
 	})
 
+	c.streamConn = ws.NewConn(c.wsConfig(), c.cfg.Logger, c.cfg.Metrics)
+	c.postConn = ws.NewConn(c.wsConfig(), c.cfg.Logger, c.cfg.Metrics)
 	c.engine = engine.New(engine.Config{
 		REST:                  c.rest,
 		PostConn:              c.PostConn,
@@ -213,7 +216,6 @@ func (c *Client) wsConfig() ws.Config {
 // first use. It reconnects until Close.
 func (c *Client) StreamConn() *ws.Conn {
 	c.streamOnce.Do(func() {
-		c.streamConn = ws.NewConn(c.wsConfig(), c.cfg.Logger, c.cfg.Metrics)
 		c.streamConn.Start(c.lifeCtx)
 	})
 	return c.streamConn
@@ -224,7 +226,6 @@ func (c *Client) StreamConn() *ws.Conn {
 // delay a transaction reply.
 func (c *Client) PostConn() *ws.Conn {
 	c.postOnce.Do(func() {
-		c.postConn = ws.NewConn(c.wsConfig(), c.cfg.Logger, c.cfg.Metrics)
 		c.postConn.Start(c.lifeCtx)
 	})
 	return c.postConn
@@ -249,19 +250,27 @@ func (c *Client) StreamConnected() bool {
 // Close stops the background work (WebSocket connections, metadata refresh)
 // and zeroes the signing keys. Safe to call multiple times.
 func (c *Client) Close() error {
-	c.lifeCancel()
-	if c.streamConn != nil {
-		c.streamConn.Close()
+	if c == nil {
+		return nil
 	}
-	if c.postConn != nil {
-		c.postConn.Close()
-	}
-	if c.rest != nil {
-		c.rest.Close()
-	}
-	var i int
-	for i = 0; i < len(c.signers); i++ {
-		c.signers[i].Close()
-	}
+	c.closeOnce.Do(func() {
+		c.lifeCancel()
+		if c.streamConn != nil {
+			c.streamConn.Close()
+		}
+		if c.postConn != nil {
+			c.postConn.Close()
+		}
+		if c.rest != nil {
+			c.rest.Close()
+		}
+		var i int
+		for i = 0; i < len(c.signers); i++ {
+			c.signers[i].Close()
+		}
+		if c.engine != nil {
+			c.engine.ClearAuthToken()
+		}
+	})
 	return nil
 }

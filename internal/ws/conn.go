@@ -52,6 +52,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -146,6 +147,7 @@ type Conn struct {
 	closed bool
 
 	writeMu   sync.Mutex
+	done      chan struct{}
 	startOnce sync.Once
 	cancel    context.CancelFunc
 
@@ -170,6 +172,7 @@ func NewConn(cfg Config, logger ltlog.Logger, metrics ltmet.CounterFactory) *Con
 		metrics = ltmet.Noop()
 	}
 	return &Conn{
+		done:         make(chan struct{}),
 		cfg:          cfg,
 		logger:       logger,
 		subs:         make(map[string]*subscriptionGroup, 16),
@@ -189,8 +192,12 @@ func (c *Conn) Start(ctx context.Context) {
 	c.startOnce.Do(func() {
 		var superviseCtx context.Context
 		var cancel context.CancelFunc
-		superviseCtx, cancel = context.WithCancel(ctx)
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		superviseCtx, cancel = context.WithCancel(ctx)
 		c.cancel = cancel
 		c.mu.Unlock()
 		go c.supervise(superviseCtx)
@@ -200,8 +207,13 @@ func (c *Conn) Start(ctx context.Context) {
 // Close terminates the connection permanently. Safe to call multiple times.
 func (c *Conn) Close() {
 	c.mu.Lock()
+	if !c.closed {
+		close(c.done)
+	}
 	c.closed = true
+	clear(c.subs)
 	var socket *websocket.Conn = c.socket
+	c.socket = nil
 	var cancel context.CancelFunc = c.cancel
 	c.mu.Unlock()
 	if cancel != nil {
@@ -212,6 +224,9 @@ func (c *Conn) Close() {
 	}
 	c.failAllPending(ErrConnClosed)
 }
+
+// Done закрывается при окончательной остановке соединения.
+func (c *Conn) Done() <-chan struct{} { return c.done }
 
 // IsConnected reports whether a live socket exists right now.
 func (c *Conn) IsConnected() bool {
@@ -356,12 +371,12 @@ exchange side is UNKNOWN.
 func (c *Conn) Post(ctx context.Context, msgType string, dataFields []byte, timeout time.Duration) (PostResult, error) {
 	c.mu.RLock()
 	var socket *websocket.Conn = c.socket
-	var closed bool = c.closed
-	c.mu.RUnlock()
-	if closed {
+	if c.closed {
+		c.mu.RUnlock()
 		return PostResult{}, ErrConnClosed
 	}
 	if socket == nil {
+		c.mu.RUnlock()
 		return PostResult{}, ErrConnNotReady
 	}
 
@@ -374,6 +389,7 @@ func (c *Conn) Post(ctx context.Context, msgType string, dataFields []byte, time
 	c.pendingMu.Lock()
 	c.pending[id] = waiter
 	c.pendingMu.Unlock()
+	c.mu.RUnlock()
 
 	var frame []byte = make([]byte, 0, len(dataFields)+len(msgType)+48)
 	frame = append(frame, `{"type":"`...)
@@ -473,43 +489,75 @@ func (c *Conn) connectAndRun(ctx context.Context) (bool, error) {
 		WriteBufferSize:   c.cfg.WriteBufferSize,
 		EnableCompression: c.cfg.EnableCompression,
 	}
+	// После TCP connect gorilla ждёт ответа Upgrade до HandshakeTimeout.
+	// Контекст владельца должен прерывать и эту фазу, включая CONNECT прокси.
+	var dialerTCP net.Dialer
+	var stopSocketCancel func() bool
+	dialer.NetDialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		var raw net.Conn
+		var err error
+		raw, err = dialerTCP.DialContext(dialCtx, network, addr)
+		if err == nil {
+			stopSocketCancel = context.AfterFunc(ctx, func() { _ = raw.Close() })
+		}
+		return raw, err
+	}
 	var socket *websocket.Conn
 	var err error
 	// The *http.Response of a successful upgrade carries no body to close: the
 	// underlying connection IS the socket (gorilla/websocket contract).
 	socket, _, err = dialer.DialContext(ctx, c.cfg.URL, nil) //nolint:bodyclose // upgrade response, see above
+	if stopSocketCancel != nil {
+		defer stopSocketCancel()
+	}
 	if err != nil {
 		return false, fmt.Errorf("dial: %w", err)
 	}
 
-	// Publish the socket and reset stateful subscribers BEFORE any frame of
-	// the new connection is processed, so a reconnect cannot mix old and new
-	// state.
-	c.mu.Lock()
+	// Снимок обработчиков снимаем до публикации сокета. Отмена контекста
+	// закрывает TCP даже пока пользовательский обработчик ожидает.
+	defer socket.Close()
+	c.mu.RLock()
 	if c.closed {
-		c.mu.Unlock()
-		_ = socket.Close()
+		c.mu.RUnlock()
 		return true, nil
 	}
-	c.socket = socket
-	var groups []*subscriptionGroup = make([]*subscriptionGroup, 0, len(c.subs))
+	var resets []func()
 	var group *subscriptionGroup
 	for _, group = range c.subs {
 		var m int
 		for m = 0; m < len(group.members); m++ {
 			if group.members[m].Reset != nil {
-				group.members[m].Reset()
+				resets = append(resets, group.members[m].Reset)
 			}
 		}
+	}
+	c.mu.RUnlock()
+
+	// Обработчик клиента может сам закрыть соединение или добавить подписку.
+	for _, reset := range resets {
+		if ctx.Err() != nil {
+			return true, nil
+		}
+		reset()
+	}
+	// Обработчик мог изменить подписки или закрыть клиент. Только сейчас
+	// снимаем актуальный набор каналов для replay и открываем доступ Post.
+	c.mu.Lock()
+	if c.closed || ctx.Err() != nil {
+		c.mu.Unlock()
+		return true, nil
+	}
+	var groups []*subscriptionGroup = make([]*subscriptionGroup, 0, len(c.subs))
+	for _, group = range c.subs {
 		groups = append(groups, group)
 	}
+	c.socket = socket
 	c.mu.Unlock()
-
 	defer func() {
 		c.mu.Lock()
 		c.socket = nil
 		c.mu.Unlock()
-		_ = socket.Close()
 		c.failAllPending(ErrDisconnected)
 	}()
 
@@ -521,20 +569,13 @@ func (c *Conn) connectAndRun(ctx context.Context) (bool, error) {
 		}
 	}
 
-	// loopCtx stops the ping loop and the ctx watcher when the read loop exits.
+	// Останавливаем keepalive при выходе из readLoop.
 	var loopCtx context.Context
 	var stopLoops context.CancelFunc
 	loopCtx, stopLoops = context.WithCancel(ctx)
 	defer stopLoops()
 
 	go c.pingLoop(loopCtx, socket)
-	go func() {
-		// Close the socket when ctx is cancelled so the blocking ReadMessage
-		// returns promptly. Also runs on normal exit, where Close is a no-op
-		// repeated by the deferred cleanup above.
-		<-loopCtx.Done()
-		_ = socket.Close()
-	}()
 
 	return true, c.readLoop(socket)
 }

@@ -53,7 +53,12 @@ func encodeSignature(sig *schnorr.Signature, out *Signature) {
 
 // Sign signs a transaction hash. Randomised; see the file header.
 func (s *Signer) Sign(hash *Hash, out *Signature) error {
-	if !s.Enabled() {
+	if s == nil {
+		return ErrSignerDisabled
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.enabled {
 		return ErrSignerDisabled
 	}
 	var sig schnorr.Signature = schnorr.SchnorrSignHashedMessage(hash.Element(), s.key)
@@ -65,7 +70,12 @@ func (s *Signer) Sign(hash *Hash, out *Signature) error {
 // reduced modulo the group order). Deterministic — FOR TESTS AND VECTOR
 // GENERATION ONLY.
 func (s *Signer) SignWithNonce(hash *Hash, k []byte, out *Signature) error {
-	if !s.Enabled() {
+	if s == nil {
+		return ErrSignerDisabled
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.enabled {
 		return ErrSignerDisabled
 	}
 	if len(k) != KeyLength {

@@ -95,7 +95,11 @@ func register(ctx context.Context, deps StreamDeps, subscription *ws.Subscriptio
 		return err
 	}
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-deps.Conn.Done():
+			return
+		case <-ctx.Done():
+		}
 		// Removes THIS consumer only; the exchange is unsubscribed when the
 		// last consumer of the channel leaves. ErrConnClosed after
 		// Client.Close is expected and ignored.

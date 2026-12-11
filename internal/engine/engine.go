@@ -305,6 +305,13 @@ func (e *Engine) AuthToken() (string, error) {
 	return token, nil
 }
 
+// ClearAuthToken удаляет кэш после остановки подписантов.
+func (e *Engine) ClearAuthToken() {
+	e.authMu.Lock()
+	defer e.authMu.Unlock()
+	e.auth.Store(nil)
+}
+
 // admitREST applies the optional local guard of a read.
 func (e *Engine) admitREST(endpoint string) error {
 	if !e.cfg.RejectWhenRateLimited || e.cfg.Limiter == nil {

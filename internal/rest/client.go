@@ -80,6 +80,8 @@ type Config struct {
 
 // Client — REST transport. Safe for concurrent use.
 type Client struct {
+	life       context.Context
+	cancel     context.CancelFunc
 	cfg        Config
 	httpClient *http.Client
 	ownsClient bool
@@ -97,6 +99,7 @@ func NewClient(cfg Config, logger ltlog.Logger) *Client {
 		base:   strings.TrimRight(cfg.BaseURL, "/") + APIPrefix,
 		logger: logger,
 	}
+	client.life, client.cancel = context.WithCancel(context.Background())
 	if cfg.HTTPClient != nil {
 		client.httpClient = cfg.HTTPClient
 		return client
@@ -119,7 +122,11 @@ func NewClient(cfg Config, logger ltlog.Logger) *Client {
 
 // Close releases idle connections of the SDK-owned client.
 func (c *Client) Close() {
-	if c == nil || !c.ownsClient {
+	if c == nil {
+		return
+	}
+	c.cancel()
+	if !c.ownsClient {
 		return
 	}
 	c.httpClient.CloseIdleConnections()
@@ -144,39 +151,43 @@ func (c *Client) Get(ctx context.Context, endpoint string, query string, auth st
 	if query != "" {
 		fullURL = fullURL + "?" + query
 	}
-	var req *http.Request
-	var err error
-	req, err = http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-	if err != nil {
-		return Result{}, lterr.New(lterr.ErrorKindInvalidRequest, "rest: build request", err)
-	}
-	return c.do(req, endpoint, auth)
+	return c.do(ctx, http.MethodGet, fullURL, endpoint, nil, "", auth)
 }
 
 // PostForm performs POST /api/v1/<endpoint> with a form-encoded body.
 func (c *Client) PostForm(ctx context.Context, endpoint string, form []byte, auth string) (Result, error) {
-	return c.post(ctx, endpoint, form, contentTypeForm, auth)
+	return c.do(ctx, http.MethodPost, c.base+endpoint, endpoint, bytes.NewReader(form), contentTypeForm, auth)
 }
 
 // PostJSON performs POST /api/v1/<endpoint> with a JSON body.
 func (c *Client) PostJSON(ctx context.Context, endpoint string, body []byte, auth string) (Result, error) {
-	return c.post(ctx, endpoint, body, contentTypeJSON, auth)
+	return c.do(ctx, http.MethodPost, c.base+endpoint, endpoint, bytes.NewReader(body), contentTypeJSON, auth)
 }
 
-// post builds and runs a POST request.
-func (c *Client) post(ctx context.Context, endpoint string, body []byte, contentType string, auth string) (Result, error) {
+// do привязывает запрос к сроку жизни транспорта и выполняет обмен.
+func (c *Client) do(ctx context.Context, method, fullURL, endpoint string, body io.Reader, contentType, auth string) (Result, error) {
+	if c.life.Err() != nil {
+		return Result{}, lterr.New(lterr.ErrorKindNetwork, "rest: client closed", c.life.Err())
+	}
+	// У обычного фонового контекста нет своих значений и сроков.
+	if ctx == context.Background() || ctx == context.TODO() || ctx == c.life {
+		ctx = c.life
+	} else if ctx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		var stop func() bool = context.AfterFunc(c.life, cancel)
+		defer func() { stop(); cancel() }()
+	}
+
 	var req *http.Request
 	var err error
-	req, err = http.NewRequestWithContext(ctx, http.MethodPost, c.base+endpoint, bytes.NewReader(body))
+	req, err = http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
 		return Result{}, lterr.New(lterr.ErrorKindInvalidRequest, "rest: build request", err)
 	}
-	req.Header.Set("Content-Type", contentType)
-	return c.do(req, endpoint, auth)
-}
-
-// do performs one round trip and classifies the answer.
-func (c *Client) do(req *http.Request, endpoint string, auth string) (Result, error) {
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 	if c.cfg.UserAgent != "" {
 		req.Header.Set("User-Agent", c.cfg.UserAgent)
 	}
@@ -186,7 +197,6 @@ func (c *Client) do(req *http.Request, endpoint string, auth string) (Result, er
 	req.Header.Set("Accept", contentTypeJSON)
 
 	var resp *http.Response
-	var err error
 	resp, err = c.httpClient.Do(req)
 	if err != nil {
 		return Result{}, lterr.New(lterr.ErrorKindNetwork, "rest: "+endpoint+": request failed", err)

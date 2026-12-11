@@ -37,6 +37,7 @@ package signing
 import (
 	"encoding/hex"
 	"errors"
+	"sync"
 
 	curve "github.com/elliottech/poseidon_crypto/curve/ecgfp5"
 	gFp5 "github.com/elliottech/poseidon_crypto/field/goldilocks_quintic_extension"
@@ -64,6 +65,7 @@ const (
 // Signer — holder of the signing key. Safe for concurrent use: signing does
 // not mutate the key.
 type Signer struct {
+	mu       sync.RWMutex
 	key      curve.ECgFp5Scalar
 	public   gFp5.Element
 	pubBytes [KeyLength]byte
@@ -146,7 +148,12 @@ func wipe(b []byte) {
 
 // Enabled reports whether the signer holds a key.
 func (s *Signer) Enabled() bool {
-	return s != nil && s.enabled
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.enabled
 }
 
 // PublicKey returns the encoded public key (40 bytes, little-endian); zero
@@ -180,6 +187,8 @@ func (s *Signer) Close() {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.key = curve.ECgFp5Scalar{}
 	s.enabled = false
 }
