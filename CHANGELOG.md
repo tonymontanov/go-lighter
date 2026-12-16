@@ -4,12 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
 ## [1.1.1] — 2026-12-11
 
 ### Fixed
 - Closing a client during signing, REST requests or WebSocket subscriptions now cancels pending work and safely releases signing keys.
-
-## [Unreleased]
 
 ## [1.1.0] — 2026-12-11
 
@@ -71,6 +71,7 @@ All notable changes to this project are documented here. The format follows
 - Tooling: Makefile, golangci-lint config, GitHub Actions (fmt, vet, race,
   cgo-free build, lint), vector generator module.
 
-[Unreleased]: https://github.com/tonymontanov/go-lighter/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/tonymontanov/go-lighter/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/tonymontanov/go-lighter/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/tonymontanov/go-lighter/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/tonymontanov/go-lighter/releases/tag/v1.0.0

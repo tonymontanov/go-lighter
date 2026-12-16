@@ -211,7 +211,7 @@ credentials, `.env.example`, `docker-compose.yml`) → docs. Core tests green
 with `-race` (mock REST + WS, no network); the only failures on the branch
 are the pre-existing `internal/analysis` golden tests (ULP float noise,
 fail on clean `qa` too). Design decisions are recorded in the core's
-`handoff.md` §3 "🔧 В работе (23.09.2026)". SDK commit `444a8c4`.
+`handoff.md`, section 3 entry dated 2026-09-23. SDK commit `444a8c4`.
 
 ### ✅ Done (2026-10-26) — streams and tier helpers for the reworked desk connector
 - `Stream().WatchAccountTrades` (`account_all_trades/{acc}`): the account's own

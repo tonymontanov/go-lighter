@@ -305,7 +305,7 @@ func (e *Engine) AuthToken() (string, error) {
 	return token, nil
 }
 
-// ClearAuthToken удаляет кэш после остановки подписантов.
+// ClearAuthToken clears cached tokens after the signers have closed.
 func (e *Engine) ClearAuthToken() {
 	e.authMu.Lock()
 	defer e.authMu.Unlock()

@@ -164,12 +164,12 @@ func (c *Client) PostJSON(ctx context.Context, endpoint string, body []byte, aut
 	return c.do(ctx, http.MethodPost, c.base+endpoint, endpoint, bytes.NewReader(body), contentTypeJSON, auth)
 }
 
-// do привязывает запрос к сроку жизни транспорта и выполняет обмен.
+// do ties the request to the transport lifetime and performs the exchange.
 func (c *Client) do(ctx context.Context, method, fullURL, endpoint string, body io.Reader, contentType, auth string) (Result, error) {
 	if c.life.Err() != nil {
 		return Result{}, lterr.New(lterr.ErrorKindNetwork, "rest: client closed", c.life.Err())
 	}
-	// У обычного фонового контекста нет своих значений и сроков.
+	// context.Background carries no values or deadline.
 	if ctx == context.Background() || ctx == context.TODO() || ctx == c.life {
 		ctx = c.life
 	} else if ctx != nil {
